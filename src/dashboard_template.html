@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hawkes order flow: do market orders trigger each other?</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  :root { --ink:#1F2430; --muted:#5B6475; --line:#E3E7EE; --bg:#F6F7F9; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:Calibri, "Segoe UI", Arial, sans-serif; color:var(--ink); background:var(--bg); }
+  header { padding:18px 28px 4px; }
+  h1 { margin:0; font-size:24px; } h2 { font-size:18px; margin:22px 0 8px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:14px; }
+  .wrap { padding:0 28px 28px; }
+  .bar { display:flex; flex-wrap:wrap; gap:14px; align-items:end; margin:10px 0; }
+  label { display:block; font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin-bottom:3px; }
+  select { padding:7px 8px; border:1px solid #CBD2DC; border-radius:6px; font:inherit; font-size:15px; background:white; min-width:150px; }
+  input[type=range] { width:200px; }
+  .val { font-weight:700; font-size:15px; }
+  .card { background:white; border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  .g2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:14px; }
+  .g3 { display:grid; grid-template-columns:1.1fr 1fr 1fr; gap:14px; margin-top:14px; }
+  .kpis { display:grid; grid-template-columns:repeat(5, 1fr); gap:10px; }
+  .kpi { background:white; border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  .kpi .v { font-size:22px; font-weight:700; } .kpi .l { font-size:12px; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { padding:5px 6px; text-align:right; border-bottom:1px solid var(--line); }
+  th:first-child, td:first-child { text-align:left; } th { color:var(--muted); font-weight:600; }
+  .note { font-size:12px; color:var(--muted); margin-top:8px; line-height:1.4; }
+  @media (max-width: 1050px) { .g2, .g3 { grid-template-columns:1fr; } .kpis { grid-template-columns:repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Do market orders trigger each other, like aftershocks after an earthquake?</h1>
+  <p>Hawkes processes fitted by maximum likelihood to every hour of Binance BTCUSDT and ETHUSDT market orders. Branching ratio, memory kernel and the Ogata residual test.</p>
+</header>
+<div class="wrap">
+  <h2>1. Explore the fits</h2>
+  <div class="bar">
+    <div><label>Symbol</label><select id="sym"></select></div>
+    <div><label>Day (UTC)</label><select id="day"></select></div>
+    <div><label>Hour (UTC)</label><select id="hour"></select></div>
+  </div>
+  <div class="kpis" id="kpis"></div>
+  <div class="card" style="margin-top:14px"><div id="dayc" style="height:300px"></div></div>
+  <div class="g3">
+    <div class="card"><div id="kern" style="height:360px"></div></div>
+    <div class="card"><div id="qq" style="height:360px"></div></div>
+    <div class="card"><b>Fit for this hour</b><table id="tbl"></table>
+      <div class="note">n = expected number of orders directly triggered by one order. KS D: distance of the rescaled inter-event times from Exp(1) (Ogata test); smaller is better. Bivariate: rows are triggered orders, columns the triggering side.</div></div>
+  </div>
+
+  <h2>2. Two minutes of real order flow</h2>
+  <div class="card"><div id="show" style="height:420px"></div>
+    <div class="note" id="shownote"></div></div>
+
+  <h2>3. Simulate it yourself</h2>
+  <div class="bar">
+    <div><label>Baseline mu (orders/s): <span class="val" id="muv"></span></label><input id="mu" type="range" min="0.5" max="20" step="0.5" value="5"></div>
+    <div><label>Branching ratio n: <span class="val" id="nv"></span></label><input id="n" type="range" min="0" max="0.98" step="0.01" value="0.8"></div>
+    <div><label>Memory (s): <span class="val" id="tauv"></span></label><input id="tau" type="range" min="0.05" max="5" step="0.05" value="0.5"></div>
+    <div><label>Seed: <span class="val" id="seedv"></span></label><input id="seed" type="range" min="1" max="50" step="1" value="11"></div>
+  </div>
+  <div class="g2">
+    <div class="card"><div id="simr" style="height:330px"></div></div>
+    <div class="card"><div id="simc" style="height:330px"></div></div>
+  </div>
+  <div class="note">Same mean rate, very different traffic: the Hawkes path clusters, its counts per second are overdispersed (Fano factor well above 1), and a share n of all events are "aftershocks". The simulator uses a seeded generator shared with <code>src/hawkes.py</code>; <code>tests/dashboard_test.js</code> checks that both produce the same paths, and that this page reproduces the intensity and residuals of section 2.</div>
+</div>
+<script>
+const CFG = /*CFG*/{};
+// ---------- engine (mirrors src/hawkes.py) ----------
+function mulberry32(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1) >>> 0;
+  t = (t ^ ((t + (Math.imul(t ^ (t >>> 7), t | 61) >>> 0)) >>> 0)) >>> 0; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function simulate(mu, a, betas, T, seed) {
+  a = [].concat(a); betas = [].concat(betas); const rnd = mulberry32(seed), s = betas.map(() => 0), out = []; let t = 0;
+  while (out.length < 2000000) {
+    let lb = mu; for (let j = 0; j < betas.length; j++) lb += a[j] * betas[j] * s[j];
+    const w = -Math.log(1 - rnd()) / lb; t += w; if (t > T) break;
+    for (let j = 0; j < betas.length; j++) s[j] *= Math.exp(-betas[j] * w);
+    let l = mu; for (let j = 0; j < betas.length; j++) l += a[j] * betas[j] * s[j];
+    if (rnd() * lb <= l) { out.push(t); for (let j = 0; j < betas.length; j++) s[j] += 1; }
+  }
+  return out;
+}
+function intensityGrid(t, state0, mu, a, betas, grid) {
+  const st = state0.slice(); let k = 0, tl = 0; const out = [];
+  for (const g of grid) {
+    while (k < t.length && t[k] < g) { for (let j = 0; j < betas.length; j++) st[j] = st[j] * Math.exp(-betas[j] * (t[k] - tl)) + 1; tl = t[k]; k++; }
+    let l = mu; for (let j = 0; j < betas.length; j++) l += a[j] * betas[j] * st[j] * Math.exp(-betas[j] * (g - tl)); out.push(l);
+  }
+  return out;
+}
+function residualsSlice(t, state0, mu, a, betas) {
+  const st = state0.slice(), out = []; let tl = 0;
+  for (const x of t) { const dt = x - tl; let v = mu * dt;
+    for (let j = 0; j < betas.length; j++) v += a[j] * st[j] * (1 - Math.exp(-betas[j] * dt));
+    out.push(v); for (let j = 0; j < betas.length; j++) st[j] = st[j] * Math.exp(-betas[j] * dt) + 1; tl = x; }
+  return out;
+}
+const kernel = (a, betas, s) => { let v = 0; for (let j = 0; j < betas.length; j++) v += a[j] * betas[j] * Math.exp(-betas[j] * s); return v; };
+window.__api = {simulate, intensityGrid, residualsSlice, kernel, mulberry32};
+
+// ---------- page ----------
+const $ = id => document.getElementById(id);
+const f = (x, d = 3) => Number.isFinite(x) ? x.toFixed(d) : "n/a";
+const lay = (title, x, y, extra = {}) => ({title: {text: title, font: {size: 15, color: "#1F2430"}, x: 0.02}, margin: {l: 55, r: 15, t: 45, b: 45},
+  paper_bgcolor: "white", plot_bgcolor: "white", font: {family: "Calibri, Arial", color: "#5B6475", size: 12},
+  xaxis: {title: x, gridcolor: "#E3E7EE"}, yaxis: {title: y, gridcolor: "#E3E7EE"}, legend: {orientation: "h", y: -0.25}, ...extra});
+const cfgP = {displayModeBar: false, responsive: true};
+const MC = {poisson: "#B3412E", exp: "#7A4FA0", multi: "#00798C"};
+const opt = (el, vals, lab = v => v) => { el.innerHTML = ""; vals.forEach(v => { const o = document.createElement("option"); o.value = v; o.textContent = lab(v); el.appendChild(o); }); };
+opt($("sym"), CFG.symbols); opt($("day"), CFG.days); opt($("hour"), [...Array(24).keys()], h => String(h).padStart(2, "0") + ":00");
+const SC = CFG.showcase; $("sym").value = SC.symbol; $("day").value = SC.day; $("hour").value = SC.hour;
+["sym", "day", "hour"].forEach(id => $(id).onchange = explore);
+const win = (s, d, h) => CFG.windows.find(w => w.symbol === s && w.day === d && w.hour === +h);
+function explore() {
+  const s = $("sym").value, d = $("day").value, h = +$("hour").value, W = win(s, d, h);
+  const dayW = CFG.windows.filter(w => w.symbol === s && w.day === d);
+  Plotly.react("dayc", [
+    {x: dayW.map(w => w.hour), y: dayW.map(w => w.multi.n), name: "n, multi-exponential", line: {color: MC.multi, width: 2.5}, mode: "lines+markers"},
+    {x: dayW.map(w => w.hour), y: dayW.map(w => w.exp.n), name: "n, one exponential", line: {color: MC.exp, dash: "dot"}, mode: "lines+markers"},
+    {x: dayW.map(w => w.hour), y: dayW.map(w => w.rate), name: "orders per second", type: "bar", yaxis: "y2", marker: {color: "#D5DAE2"}, opacity: 0.7},
+    {x: [h], y: [W ? W.multi.n : null], mode: "markers", marker: {size: 14, color: "#1F2430", symbol: "circle-open", line: {width: 3}}, name: "selected hour"}],
+    lay(`${s} ${d}: branching ratio by hour`, "Hour (UTC)", "n", {yaxis: {title: "Branching ratio n", range: [0, 1.05], gridcolor: "#E3E7EE"},
+      yaxis2: {title: "orders / s", overlaying: "y", side: "right", showgrid: false}}), cfgP);
+  if (!W) { $("kpis").innerHTML = "<div class='kpi'><div class='v'>no fit</div><div class='l'>too few events</div></div>"; return; }
+  const K = [[W.events.toLocaleString(), "Market orders in the hour"], [f(W.multi.n), "Branching ratio n (multi-exponential)"],
+             [f(1 - W.multi.mu / W.rate, 2), "Share of orders that are endogenous, 1 - mu / rate"],
+             [f(W.exp.half_life_s * 1000, 1) + " ms", "Half-life, one-exponential fit"], [f(W.rho), "Spectral radius, buy/sell model"]];
+  $("kpis").innerHTML = K.map(([v, l]) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+  Plotly.react("kern", [{x: CFG.lags, y: CFG.lags.map(x => kernel(W.multi.a, CFG.betas, x)), name: "multi-exponential", line: {color: MC.multi, width: 3}},
+                        {x: CFG.lags, y: CFG.lags.map(x => W.exp.a * W.exp.beta * Math.exp(-W.exp.beta * x)), name: "one exponential", line: {color: MC.exp, dash: "dot", width: 2}}],
+    lay("Memory kernel phi(t)", "seconds since an order", "orders/s per order", {xaxis: {type: "log", title: "seconds since an order", gridcolor: "#E3E7EE"},
+      yaxis: {type: "log", title: "phi(t)", gridcolor: "#E3E7EE", range: [-4, 5]}}), cfgP);
+  const mx = Math.max(...W.qq.multi[0]);
+  Plotly.react("qq", ["poisson", "exp", "multi"].map(m => ({x: W.qq[m][0], y: W.qq[m][1], mode: "markers", name: m === "multi" ? "multi-exp" : m, marker: {color: MC[m], size: 6}}))
+    .concat([{x: [0, mx], y: [0, mx], mode: "lines", line: {color: "#1F2430", dash: "dash"}, name: "Exp(1)"}]),
+    lay("Ogata test: QQ plot of rescaled times", "Exp(1) quantile", "empirical quantile"), cfgP);
+  const G = W.G;
+  $("tbl").innerHTML = `<tr><th></th><th>Poisson</th><th>One exp</th><th>Multi-exp</th></tr>
+    <tr><td>Baseline mu (1/s)</td><td>${f(W.rate, 2)}</td><td>${f(W.exp.mu, 2)}</td><td>${f(W.multi.mu, 2)}</td></tr>
+    <tr><td>Branching ratio n</td><td>0</td><td>${f(W.exp.n)}</td><td>${f(W.multi.n)}</td></tr>
+    <tr><td>KS D (Ogata)</td><td>${f(W.ks.poisson, 4)}</td><td>${f(W.ks.exp, 4)}</td><td>${f(W.ks.multi, 4)}</td></tr>
+    <tr><td>KS p-value</td><td>${W.ksp.poisson < 1e-4 ? "<0.0001" : f(W.ksp.poisson, 4)}</td><td>${W.ksp.exp < 1e-4 ? "<0.0001" : f(W.ksp.exp, 4)}</td><td>${W.ksp.multi < 1e-4 ? "<0.0001" : f(W.ksp.multi, 4)}</td></tr>
+    <tr><td>Bivariate: sells from sells / buys</td><td colspan="3">${f(G[0][0])} / ${f(G[0][1])}</td></tr>
+    <tr><td>Bivariate: buys from sells / buys</td><td colspan="3">${f(G[1][0])} / ${f(G[1][1])}</td></tr>
+    <tr><td>Omori exponent 1 + theta</td><td colspan="3">${f(1 + W.theta, 2)}</td></tr>`;
+}
+function showcase() {
+  const grid = []; for (let i = 0; i <= 2400; i++) grid.push(i * 0.05);
+  const lam = intensityGrid(SC.t, SC.state0, SC.mu, SC.a, SC.betas, grid);
+  const b = SC.t.filter((_, i) => SC.buy[i] === 1), s = SC.t.filter((_, i) => SC.buy[i] === 0), top = Math.max(...lam) * 1.6;
+  Plotly.react("show", [{x: grid, y: lam, name: "Fitted Hawkes intensity", line: {color: "#00798C", width: 1.2}},
+    {x: [0, 120], y: [SC.events_hour / 3600, SC.events_hour / 3600], name: "Poisson (hour's average rate)", line: {color: "#B3412E", dash: "dash"}},
+    {x: [0, 120], y: [SC.mu, SC.mu], name: "Baseline mu", line: {color: "#1F2430", dash: "dot"}},
+    {x: b, y: b.map(() => top), mode: "markers", marker: {symbol: "line-ns-open", size: 10, color: "#00798C"}, name: "buy orders"},
+    {x: s, y: s.map(() => top * 1.5), mode: "markers", marker: {symbol: "line-ns-open", size: 10, color: "#B3412E"}, name: "sell orders"}],
+    lay(`${SC.symbol} ${SC.day} ${String(SC.hour).padStart(2, "0")}:00 UTC (a typical hour): its busiest two minutes`, "seconds", "orders per second", {yaxis: {type: "log", title: "orders per second (log)", gridcolor: "#E3E7EE"}}), cfgP);
+  $("shownote").textContent = `${SC.t.length.toLocaleString()} market orders in 120 seconds. The intensity is recomputed in your browser from the events and the fitted parameters.`;
+}
+function sim() {
+  const mu = +$("mu").value, n = +$("n").value, tau = +$("tau").value, seed = +$("seed").value;
+  $("muv").textContent = mu; $("nv").textContent = n; $("tauv").textContent = tau; $("seedv").textContent = seed;
+  const T = 120, h = simulate(mu, n, 1 / tau, T, seed), rate = h.length / T, p = simulate(rate, 0, 1, T, seed + 1000);
+  const cnt = arr => { const c = new Array(T).fill(0); arr.forEach(x => c[Math.min(T - 1, Math.floor(x))]++); return c; };
+  const fano = c => { const m = c.reduce((a, b) => a + b, 0) / c.length; return c.reduce((a, b) => a + (b - m) ** 2, 0) / c.length / m; };
+  const ch = cnt(h), cp = cnt(p);
+  Plotly.react("simr", [{x: h, y: h.map(() => 1), mode: "markers", marker: {symbol: "line-ns-open", size: 18, color: "#00798C"}, name: `Hawkes (${h.length} events)`},
+                        {x: p, y: p.map(() => 0), mode: "markers", marker: {symbol: "line-ns-open", size: 18, color: "#B3412E"}, name: `Poisson, same rate (${p.length})`}],
+    lay("Event times", "seconds", "", {yaxis: {showticklabels: false, range: [-0.7, 1.7]}}), cfgP);
+  Plotly.react("simc", [{x: [...Array(T).keys()], y: ch, type: "bar", name: `Hawkes, Fano ${f(fano(ch), 1)}`, marker: {color: "#00798C"}},
+                        {x: [...Array(T).keys()], y: cp, type: "scatter", mode: "lines", name: `Poisson, Fano ${f(fano(cp), 1)}`, line: {color: "#B3412E"}}],
+    lay(`Events per second (mean rate ${f(rate, 1)}/s, theory mu/(1-n) = ${f(mu / (1 - n), 1)})`, "second", "events"), cfgP);
+}
+["mu", "n", "tau", "seed"].forEach(id => $(id).oninput = sim);
+explore(); showcase(); sim();
+</script>
+</body>
+</html>
